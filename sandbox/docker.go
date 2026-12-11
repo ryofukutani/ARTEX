@@ -3,7 +3,9 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -107,10 +109,12 @@ func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // DockerBackend implements Backend using Docker Engine's Unix socket REST API.
 type DockerBackend struct {
-	cfg   DockerConfig
-	http  *http.Client
-	mu    sync.Mutex
-	tasks map[string]*taskContainers
+	cfg            DockerConfig
+	http           *http.Client
+	mu             sync.Mutex
+	tasks          map[string]*taskContainers
+	runtimeChecked bool
+	runtimeGVisor  bool
 }
 
 // NewDockerBackend creates a DockerBackend talking to cfg.SocketPath.
@@ -690,6 +694,148 @@ func (b *DockerBackend) localCaptureDir(taskID string) string {
 	return filepath.Join(b.cfg.AuditRoot, "_capture-ca", taskID)
 }
 
+// taskResolverFile renders the per-task resolver file bound into the egress
+// proxy under gVisor. Docker's Dns option only feeds the embedded resolver
+// (127.0.0.11), which never answers under the gVisor runtime.
+func taskResolverFile(servers []string) []byte {
+	var rb strings.Builder
+	for _, d := range servers {
+		rb.WriteString("nameserver " + d + "\n")
+	}
+	rb.WriteString("options edns0\n")
+	return []byte(rb.String())
+}
+
+// resolverDirName is the runner-only directory, under the audit root, of the
+// resolver file bound into the egress proxies under gVisor. A task ID starts
+// with a letter or a digit (isValidTaskID), so it is never a task's audit
+// directory.
+const (
+	resolverDirName  = "_resolver"
+	resolverFileName = "resolv.conf"
+)
+
+func isGVisorRuntime(name, path string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	p := strings.ToLower(strings.TrimSpace(path))
+	return strings.Contains(n, "runsc") || strings.Contains(n, "gvisor") ||
+		strings.Contains(p, "runsc") || strings.Contains(p, "gvisor")
+}
+
+// usesGVisorRuntime reports whether the Docker daemon's default container
+// runtime is gVisor (runsc). Standard runtimes (runc, crun) run Docker's
+// embedded DNS at 127.0.0.11, which forwards to HostConfig.Dns while resolving
+// capture-net container names such as artex:8788. Over-mounting /etc/resolv.conf
+// is therefore restricted to gVisor, where 127.0.0.11 does not answer.
+func (b *DockerBackend) usesGVisorRuntime(ctx context.Context) bool {
+	b.mu.Lock()
+	checked := b.runtimeChecked
+	gvisor := b.runtimeGVisor
+	b.mu.Unlock()
+	if checked {
+		return gvisor
+	}
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/info", nil)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var info struct {
+		DefaultRuntime string `json:"DefaultRuntime"`
+		Runtimes       map[string]struct {
+			Path string `json:"path"`
+		} `json:"Runtimes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return false
+	}
+	name := info.DefaultRuntime
+	path := ""
+	if rt, ok := info.Runtimes[name]; ok {
+		path = rt.Path
+	}
+	gvisor = isGVisorRuntime(name, path)
+	if name != "" || len(info.Runtimes) > 0 {
+		b.mu.Lock()
+		b.runtimeChecked = true
+		b.runtimeGVisor = gvisor
+		b.mu.Unlock()
+	}
+	return gvisor
+}
+
+// writeTaskResolverFile writes the resolver file of the egress proxies. The
+// file is the same for every task (ARTEX_TASK_DNS), and it is kept out of the
+// tasks' audit directories: a task's proxy has its audit directory mounted
+// read-write and owns it (10001:10001), so a file the runner wrote there by
+// name and bound by path could be swapped for a link, for the runner (root)
+// to write through or for Docker to bind from anywhere on the host. All writes
+// and renames are anchored on os.Root directory descriptors and never open the
+// target by name for writing; a link at AuditRoot or _resolver is refused.
+func (b *DockerBackend) writeTaskResolverFile() error {
+	if fi, err := os.Lstat(b.cfg.AuditRoot); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("%s is not a directory", b.cfg.AuditRoot)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(b.cfg.AuditRoot, 0o755); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(b.cfg.AuditRoot); err != nil {
+		return err
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", b.cfg.AuditRoot)
+	}
+	auditRoot, err := os.OpenRoot(b.cfg.AuditRoot)
+	if err != nil {
+		return err
+	}
+	defer auditRoot.Close()
+	if err := auditRoot.Mkdir(resolverDirName, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	fi, err := auditRoot.Lstat(resolverDirName)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", filepath.Join(b.cfg.AuditRoot, resolverDirName))
+	}
+	dirRoot, err := auditRoot.OpenRoot(resolverDirName)
+	if err != nil {
+		return err
+	}
+	defer dirRoot.Close()
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmpName := ".resolv-" + hex.EncodeToString(nonce[:])
+	tmp, err := dirRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(taskResolverFile(b.cfg.TaskDNS))
+	if err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = dirRoot.Rename(tmpName, resolverFileName)
+	}
+	if err != nil {
+		_ = dirRoot.Remove(tmpName)
+	}
+	return err
+}
+
 // writeCaptureCA replaces the task's capture CA when it changed. The PEM was
 // validated (certificates only) by ValidateExecRequest.
 func (b *DockerBackend) writeCaptureCA(taskID, pem string) error {
@@ -741,21 +887,56 @@ func captureExecEnv(env map[string]string, capture, chained bool) map[string]str
 	return out
 }
 
-func scopeFingerprint(domains, cidrs []string) string {
+// scopeFingerprint identifies the egress policy a proxy was built for. Fields
+// are length-prefixed: joining with "," and "|" let two different policies
+// (["a,b"] and ["a","b"], or a pattern containing the separator) hash the same,
+// so a changed scope could keep the old proxy and the change would not apply.
+func scopeFingerprint(domains, cidrs []string, deny []DenyRule) string {
 	d := append([]string(nil), domains...)
 	c := append([]string(nil), cidrs...)
 	sort.Strings(d)
 	sort.Strings(c)
-	return strings.Join(d, ",") + "|" + strings.Join(c, ",")
+	r := append([]DenyRule(nil), deny...)
+	sort.Slice(r, func(i, j int) bool {
+		if r[i].Kind != r[j].Kind {
+			return r[i].Kind < r[j].Kind
+		}
+		return r[i].Pattern < r[j].Pattern
+	})
+	var b strings.Builder
+	writeStrings := func(items []string) {
+		b.WriteString(strconv.Itoa(len(items)))
+		b.WriteByte(';')
+		for _, it := range items {
+			b.WriteString(strconv.Itoa(len(it)))
+			b.WriteByte(':')
+			b.WriteString(it)
+		}
+	}
+	writeStrings(d)
+	writeStrings(c)
+	// Block rules belong in the fingerprint: without them a rule saved while a
+	// task is running would keep the old proxy policy until the worker is
+	// recreated, and the block would silently not apply.
+	b.WriteString(strconv.Itoa(len(r)))
+	b.WriteByte(';')
+	for _, rule := range r {
+		for _, field := range []string{rule.Kind, rule.Pattern} {
+			b.WriteString(strconv.Itoa(len(field)))
+			b.WriteByte(':')
+			b.WriteString(field)
+		}
+	}
+	return b.String()
 }
 
-func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string) (*taskContainers, error) {
-	return b.ensureTaskCapture(ctx, taskID, scopeDomains, scopeCIDRs, nil)
+func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule) (*taskContainers, error) {
+	return b.ensureTaskCapture(ctx, taskID, scopeDomains, scopeCIDRs, denyRules, nil)
 }
 
 // ensureTaskCapture is ensureTask that also sets the task's capture state;
 // nil keeps the state of the last request that set it.
-func (b *DockerBackend) ensureTaskCapture(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, capture *captureRequest) (*taskContainers, error) {
+func (b *DockerBackend) ensureTaskCapture(ctx context.Context, taskID string, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, capture *captureRequest) (*taskContainers, error) {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
 	if tc == nil {
@@ -763,15 +944,15 @@ func (b *DockerBackend) ensureTaskCapture(ctx context.Context, taskID string, sc
 		b.tasks[taskID] = tc
 	}
 	b.mu.Unlock()
-	return b.ensureTaskStateCapture(ctx, tc, scopeDomains, scopeCIDRs, nil, capture)
+	return b.ensureTaskStateCapture(ctx, tc, scopeDomains, scopeCIDRs, denyRules, nil, capture)
 }
 
 // MCP callers pin a lifecycle epoch so a pause/delete cannot revive task resources.
-func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, epoch *uint64) (*taskContainers, error) {
-	return b.ensureTaskStateCapture(ctx, tc, scopeDomains, scopeCIDRs, epoch, nil)
+func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64) (*taskContainers, error) {
+	return b.ensureTaskStateCapture(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, nil)
 }
 
-func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, epoch *uint64, capture *captureRequest) (*taskContainers, error) {
+func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest) (*taskContainers, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
 	// Delete may have completed while this request waited for the lifecycle lock.
@@ -794,7 +975,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 	// Capture off keeps the fingerprint of before, so the proxy of a task
 	// that never turns capture on is not recreated. A new capture token (the
 	// panel restarted) recreates a chained proxy, which holds the old one.
-	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
+	sh := scopeFingerprint(scopeDomains, scopeCIDRs, denyRules)
 	if tc.capture {
 		sh += "|capture=" + b.cfg.CaptureUpstream + "|" + b.cfg.CaptureNet + "|" + tc.captureToken
 	}
@@ -860,10 +1041,19 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		if err != nil {
 			return nil, err
 		}
+		denyJSON := "[]"
+		if len(denyRules) > 0 {
+			raw, err := json.Marshal(denyRules)
+			if err != nil {
+				return nil, fmt.Errorf("marshal deny rules: %w", err)
+			}
+			denyJSON = string(raw)
+		}
 		proxyEnv := []string{
 			"ARTEX_TASK_ID=" + taskID,
 			"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
 			"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
+			"ARTEX_DENY_RULES=" + denyJSON,
 			fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
 			fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
 			"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
@@ -898,7 +1088,19 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		// Omit "Dns" when unset so the serialized spec stays byte-identical
 		// to the pre-feature form for ARTEX_TASK_DNS-less deployments.
 		if len(b.cfg.TaskDNS) > 0 {
-			proxySpec["HostConfig"].(map[string]any)["Dns"] = b.cfg.TaskDNS
+			hostCfg := proxySpec["HostConfig"].(map[string]any)
+			hostCfg["Dns"] = b.cfg.TaskDNS
+			// On standard Docker (runc), HostConfig.Dns already configures the
+			// upstream servers behind Docker's embedded resolver (127.0.0.11),
+			// which must stay active so capture-net container names (artex:8788)
+			// resolve. Only under gVisor (runsc) does 127.0.0.11 fail to answer,
+			// so only gVisor gets the direct /etc/resolv.conf bind mount.
+			if b.usesGVisorRuntime(ctx) {
+				if err := b.writeTaskResolverFile(); err != nil {
+					return nil, fmt.Errorf("write task resolver file: %w", err)
+				}
+				hostCfg["Binds"] = append(hostCfg["Binds"].([]string), filepath.Join(b.resolveHostAuditRoot(ctx), resolverDirName, resolverFileName)+":/etc/resolv.conf:ro")
+			}
 		}
 		pid, err := b.createContainer(ctx, proxyName, proxySpec)
 		if err != nil {
@@ -1038,7 +1240,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	if capture {
 		state.token = req.Capture.Token
 	}
-	tc, err := b.ensureTaskCapture(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, state)
+	tc, err := b.ensureTaskCapture(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, state)
 	if err != nil {
 		return ExecResponse{}, err
 	}

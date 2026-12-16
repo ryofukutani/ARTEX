@@ -259,6 +259,8 @@ func hintAuthor(origin string) string {
 		return "The human (via the main agent)"
 	case "orchestrator":
 		return "A cross-task orchestration"
+	case WorldModelHintOrigin:
+		return "The world model (an advisory signal, neither an instruction nor evidence)"
 	case "":
 		return "A source that was not recorded"
 	default:
@@ -660,6 +662,9 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// traffic_refs against it. No checker means finding proofs are refused.
 	if c, ok := p.findingRecorder.(TrafficCaptureChecker); ok {
 		tsx.SetTrafficProofChecker(c.TrafficExists)
+	}
+	if c, ok := p.findingRecorder.(TaskTrafficCaptureChecker); ok {
+		tsx.SetTaskTrafficChecker(c.TrafficExistsForTask)
 	}
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())

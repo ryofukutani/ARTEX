@@ -9,7 +9,7 @@ x-logging: &default-logging
 
 services:
   postgres:
-    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-artex}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Please set POSTGRES_PASSWORD in .env}
@@ -95,6 +95,9 @@ services:
       ARTEX_LLM_REQUEST_TIMEOUT: ${ARTEX_LLM_REQUEST_TIMEOUT:-}
       ARTEX_LLM_RESPONSE_HEADER_TIMEOUT: ${ARTEX_LLM_RESPONSE_HEADER_TIMEOUT:-}
       ARTEX_LLM_STREAM_IDLE_TIMEOUT: ${ARTEX_LLM_STREAM_IDLE_TIMEOUT:-}
+      # Bounded full-detail worker trace search probe (empty = code default 2048;
+      # 0 disables the probe path and keeps the original query).
+      ARTEX_TRACE_SEARCH_PROBE_LIMIT: ${ARTEX_TRACE_SEARCH_PROBE_LIMIT:-}
       # Exact host:port list the model-list fetch may reach on private addresses (e.g. host.docker.internal:11434 for Ollama).
       ARTEX_LLM_PRIVATE_ENDPOINTS: ${ARTEX_LLM_PRIVATE_ENDPOINTS:-}
       ARTEX_NOTIFY_PRIVATE_ENDPOINTS: ${ARTEX_NOTIFY_PRIVATE_ENDPOINTS:-}
